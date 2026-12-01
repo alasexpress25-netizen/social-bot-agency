@@ -1,0 +1,53 @@
+name: Agente analista (diagnostico semanal con IA)
+
+on:
+  schedule:
+    # Lunes 07:00 America/Sao_Paulo (UTC-3) = 10:00 UTC: dos horas ANTES de
+    # content_planner.yml (12:00 UTC), para que el diagnostico ya este
+    # guardado cuando corra el plan semanal.
+    - cron: "0 10 * * 1"
+  workflow_dispatch:
+    inputs:
+      client_id:
+        description: "UUID de un cliente (vacio = todos los activos)"
+        required: false
+        default: ""
+      dry_run:
+        description: "Solo calcular y mostrar estadisticas (sin IA, sin escribir)"
+        type: boolean
+        default: false
+
+jobs:
+  analizar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - run: pip install -r scheduler/requirements.txt
+
+      - name: Autotest offline
+        run: python scheduler/analyst_agent.py --selftest
+
+      - name: Correr analista
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          CLAUDE_API_KEY: ${{ secrets.CLAUDE_API_KEY }}
+          # Cuota separada para los agentes (opcionales: ai_client.py cae
+          # a la key base si el secret no existe o esta vacio).
+          GEMINI_API_KEY_AGENTS: ${{ secrets.GEMINI_API_KEY_AGENTS }}
+          GROQ_API_KEY_AGENTS: ${{ secrets.GROQ_API_KEY_AGENTS }}
+          OPENAI_API_KEY_AGENTS: ${{ secrets.OPENAI_API_KEY_AGENTS }}
+          CLAUDE_API_KEY_AGENTS: ${{ secrets.CLAUDE_API_KEY_AGENTS }}
+        run: |
+          ARGS=""
+          if [ -n "${{ github.event.inputs.client_id }}" ]; then ARGS="$ARGS --client-id=${{ github.event.inputs.client_id }}"; fi
+          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then ARGS="$ARGS --dry-run"; fi
+          python scheduler/analyst_agent.py $ARGS
