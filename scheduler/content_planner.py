@@ -359,6 +359,32 @@ def compute_scored_posts(client_id):
     return scored, published
 
 
+def get_approved_strategy(client_id):
+    """Estrategia mensual APROBADA por la agencia (socialbot_strategy, escrita
+    por strategist_agent.py), o None. Toma la aprobada mas reciente del mes
+    actual o del anterior: los primeros dias del mes, mientras la nueva sigue
+    en borrador, se sigue usando la del mes pasado. Los borradores NUNCA se
+    usan: nada de contenido de marca sin aprobacion humana."""
+    today = datetime.now(timezone.utc).date()
+    prev_month_start = (today.replace(day=1) - timedelta(days=1)).replace(day=1)
+    try:
+        rows = sb_get(
+            "socialbot_strategy",
+            {
+                "client_id": f"eq.{client_id}",
+                "status": "eq.approved",
+                "period_month": f"gte.{prev_month_start.isoformat()}",
+                "order": "period_month.desc",
+                "limit": "1",
+            },
+        )
+    except Exception as e:
+        # Si la tabla no existe o falla la consulta, el plan sale como siempre.
+        print(f"  (sin estrategia: no se pudo leer socialbot_strategy: {e})")
+        return None
+    return rows[0] if rows else None
+
+
 def build_context(client, ai_settings):
     client_id = client["id"]
 
@@ -407,6 +433,7 @@ def build_context(client, ai_settings):
         "positive_reviews": positive_reviews,
         "hook_type_ranking": build_hook_type_ranking(scored),
         "recycle_candidate": get_recycle_candidate(client_id),
+        "strategy": get_approved_strategy(client_id),
     }
 
 
@@ -641,6 +668,26 @@ def build_prompt(client, ai_settings, context, num_days):
     )
     if knowledge_base:
         parts.append(f"Informacion real del negocio (fuente de verdad, no inventes precios/datos fuera de esto): {knowledge_base}.")
+
+    strategy = context.get("strategy")
+    if strategy:
+        pillars_txt = ", ".join(
+            f"{p.get('name') or p.get('key')} ({p.get('weight')}%)" for p in (strategy.get("pillars") or [])
+        )
+        strat_parts = [f"Objetivo del mes: {strategy.get('objective')}."]
+        if pillars_txt:
+            strat_parts.append(
+                f"Peso de cada pilar en las ideas del mes: {pillars_txt}. Repartí las ideas de esta semana priorizando "
+                "los pilares de mayor peso (respetando igual no repetir el mismo pilar dos veces en la tanda)."
+            )
+        if strategy.get("tone_notes"):
+            strat_parts.append(f"Tono para este mes: {strategy['tone_notes']}.")
+        if strategy.get("avoid"):
+            strat_parts.append("Evitar este mes: " + "; ".join(strategy["avoid"]) + ".")
+        parts.append(
+            "ESTRATEGIA MENSUAL APROBADA por la agencia para este cliente (orienta que priorizar; la regla de no "
+            "inventar datos sigue por encima de todo): " + " ".join(strat_parts)
+        )
 
     if context.get("positive_reviews"):
         reviews_txt = " || ".join(
