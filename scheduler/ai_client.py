@@ -251,6 +251,30 @@ def parse_json(raw):
 # ---------------------------------------------------------------------------
 # API publica
 # ---------------------------------------------------------------------------
+def _shape(data):
+    """Descripcion corta de lo que devolvio el modelo (para el log de fallas)."""
+    if isinstance(data, dict):
+        return "objeto con claves " + str(list(data)[:8])
+    if isinstance(data, list):
+        return f"lista de {len(data)}" + (f" ({_shape(data[0])})" if data else "")
+    return type(data).__name__
+
+
+def _unwrap_json(data, required_keys):
+    """Algunos modelos envuelven la respuesta: [{...}] o {"analysis": {...}}.
+    Si hay claves requeridas y el contenido envuelto las trae, se usa ese."""
+    if not required_keys:
+        return data
+    for _ in range(2):
+        if isinstance(data, list) and len(data) == 1 and isinstance(data[0], dict):
+            data = data[0]
+        if isinstance(data, dict) and not all(k in data for k in required_keys):
+            inner = [v for v in data.values() if isinstance(v, dict) and all(k in v for k in required_keys)]
+            if len(inner) == 1:
+                data = inner[0]
+    return data
+
+
 def _build_chain(requested, fallbacks):
     if fallbacks == "auto":
         extra = {"gemini": ["groq"], "groq": ["gemini"]}.get(requested, [])
@@ -294,10 +318,10 @@ def call_ai_json_meta(
         model = get_model(p)
         try:
             raw = _CALLERS[p](key, model, system_prompt, user_prompt, temperature, timeout, max_tokens)
-            data = parse_json(raw)
+            data = _unwrap_json(parse_json(raw), required_keys)
             missing = [k for k in required_keys if not (isinstance(data, dict) and k in data)]
             if missing:
-                raise AIError(f"faltan claves en el JSON: {missing}")
+                raise AIError(f"faltan claves en el JSON: {missing} (llego: {_shape(data)})")
         except Exception as e:  # noqa: BLE001 - cualquier falla => probar el siguiente
             msg = str(e) if isinstance(e, AIError) else f"{type(e).__name__}: {e}"
             attempts.append({"provider": p, "ok": False, "error": msg[:300]})
