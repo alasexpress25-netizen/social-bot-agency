@@ -52,6 +52,19 @@ MAX_METRICS_FETCH_FAILURES = 3
 RETRY_COOLDOWN_HOURS = 24
 
 
+def _log_graph_error(what, obj_id, e):
+    """Deja rastro del error de Meta (antes se tragaba en silencio y por eso
+    reach/saved de los videos quedaban en null sin ningun aviso)."""
+    detail = ""
+    resp = getattr(e, "response", None)
+    if resp is not None:
+        try:
+            detail = resp.text[:250]
+        except Exception:  # noqa: BLE001
+            detail = ""
+    print(f"  [metricas] {what} fallo para {obj_id}: {detail or e}")
+
+
 def _fetch_facebook_post_insights(post_id, access_token):
     """Reach de un post de Pagina. Best-effort: si Meta no tiene el dato
     todavia (posts muy recientes) o el permiso no alcanza, no rompe nada --
@@ -75,7 +88,8 @@ def _fetch_facebook_post_insights(post_id, access_token):
         r.raise_for_status()
         values = {d["name"]: d["values"][0]["value"] for d in r.json().get("data", []) if d.get("values")}
         return values.get("post_total_media_view_unique"), None
-    except Exception:
+    except Exception as e:  # noqa: BLE001
+        _log_graph_error("reach de post de Facebook", post_id, e)
         return None, None
 
 
@@ -102,7 +116,8 @@ def _fetch_instagram_reach_and_saved(media_id, access_token):
             if d.get("values"):
                 values[d["name"]] = d["values"][0]["value"]
         return values.get("reach"), values.get("saved")
-    except Exception:
+    except Exception as e:  # noqa: BLE001
+        _log_graph_error("reach/saved de post de Instagram", media_id, e)
         return None, None
 
 
