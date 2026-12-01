@@ -346,7 +346,7 @@ def strategize_client(client, force=False, dry_run=False):
     try:
         data, meta = call_ai_json_meta(
             ai.get("agent_provider") or "gemini", SYSTEM_PROMPT, build_user_prompt(inputs),
-            scope="AGENTS", temperature=0.4, max_tokens=2500,
+            scope="AGENTS", temperature=0.4, max_tokens=8000,
             required_keys=("objective", "pillars"),
         )
         strategy = sanitize_strategy(data)

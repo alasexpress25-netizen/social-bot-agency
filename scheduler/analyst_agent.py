@@ -385,7 +385,7 @@ def analyze_client(client, dry_run=False):
 
         data, meta = call_ai_json_meta(
             provider, SYSTEM_PROMPT, build_user_prompt(name, ai.get("topics"), stats),
-            scope="AGENTS", temperature=0.3, max_tokens=2500,
+            scope="AGENTS", temperature=0.3, max_tokens=8000,
             required_keys=("summary", "findings", "recommendations"),
         )
         analysis = sanitize_analysis(data)

@@ -139,6 +139,8 @@ def _call_gemini(key, model, system, user, temperature, timeout, max_tokens):
         text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
     except (KeyError, IndexError, TypeError):
         text = ""
+    if (data.get("candidates") or [{}])[0].get("finishReason") == "MAX_TOKENS":
+        raise AIError("Gemini cortó la respuesta por límite de tokens (MAX_TOKENS)")
     if not text.strip():
         first = (data.get("candidates") or [{}])[0]
         reason = (data.get("promptFeedback") or {}).get("blockReason") or first.get("finishReason")
@@ -236,15 +238,20 @@ def parse_json(raw):
     except ValueError:
         pass
     decoder = json.JSONDecoder()
+    # Texto antes/despues del JSON: se decodifica desde la PRIMERA llave o
+    # corchete. Si eso falla (tipicamente JSON truncado por limite de tokens)
+    # se rinde: antes se seguia buscando mas adentro y se devolvia un
+    # fragmento interno (ej. un solo "finding") como si fuera la respuesta.
     # Se prefieren objetos {...} (lo que piden los prompts) antes que listas.
     for opener in "{[":
-        for i, ch in enumerate(text):
-            if ch == opener:
-                try:
-                    obj, _ = decoder.raw_decode(text[i:])
-                    return obj
-                except ValueError:
-                    continue
+        i = text.find(opener)
+        if i == -1:
+            continue
+        try:
+            obj, _ = decoder.raw_decode(text[i:])
+            return obj
+        except ValueError:
+            raise AIError(f"JSON incompleto o inválido (¿cortado por límite de tokens?): {text[:120]!r}...")
     raise AIError(f"la respuesta no es JSON válido: {text[:200]!r}")
 
 
