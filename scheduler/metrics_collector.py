@@ -89,36 +89,40 @@ def _fetch_facebook_post_insights(post_id, access_token):
         values = {d["name"]: d["values"][0]["value"] for d in r.json().get("data", []) if d.get("values")}
         return values.get("post_total_media_view_unique"), None
     except Exception as e:  # noqa: BLE001
-        # Los videos de Pagina son nodos 'Video': no tienen el campo 'insights'
-        # (error #100 "nonexisting field (insights)"), tienen 'video_insights'.
+        # Los videos/reels de Pagina son nodos 'Video': no tienen el campo
+        # 'insights' (error #100 "nonexisting field (insights)"), tienen
+        # 'video_insights' y ahi NO hay alcance unico -- se piden las
+        # reproducciones aparte (ver _fetch_facebook_video_metrics). No es un
+        # error real, asi que no se loguea.
         resp = getattr(e, "response", None)
         if resp is not None and "nonexisting field" in (resp.text or ""):
-            return _fetch_facebook_video_reach(post_id, access_token), None
+            return None, None
         _log_graph_error("reach de post de Facebook", post_id, e)
         return None, None
 
 
-# Metricas de alcance unico para videos de Pagina, en orden de preferencia.
-# Meta renombra/depreca estas metricas seguido: se prueban en orden y cada
-# fallo queda logueado para ver cual sigue vigente.
-_FB_VIDEO_REACH_METRICS = ("total_video_media_view_unique", "total_video_impressions_unique")
-
-
-def _fetch_facebook_video_reach(video_id, access_token):
-    for metric in _FB_VIDEO_REACH_METRICS:
-        try:
-            r = requests.get(
-                f"https://graph.facebook.com/{GRAPH_API_VERSION}/{video_id}/video_insights",
-                params={"metric": metric, "access_token": access_token},
-                timeout=30,
-            )
-            r.raise_for_status()
-            for d in r.json().get("data", []):
-                if d.get("name") == metric and d.get("values"):
-                    return d["values"][0]["value"]
-        except Exception as e:  # noqa: BLE001
-            _log_graph_error(f"video_insights ({metric}) de Facebook", video_id, e)
-    return None
+def _fetch_facebook_video_metrics(video_id, access_token):
+    """Reproducciones y tiempo promedio de un video/reel de Pagina de Facebook
+    (edge 'video_insights'). Meta no ofrece alcance unico para videos de
+    Pagina; si ofrece 'fb_reels_total_plays' (reproducciones, incluye
+    repeticiones) y 'post_video_avg_time_watched' (ms). Para un post que no
+    es video el edge no existe: devuelve (None, None) sin ruido en el log.
+    Devuelve (plays, avg_watch_time_ms)."""
+    try:
+        r = requests.get(
+            f"https://graph.facebook.com/{GRAPH_API_VERSION}/{video_id}/video_insights",
+            params={"metric": "fb_reels_total_plays,post_video_avg_time_watched", "access_token": access_token},
+            timeout=30,
+        )
+        r.raise_for_status()
+        values = {d["name"]: d["values"][0]["value"] for d in r.json().get("data", []) if d.get("values")}
+        return values.get("fb_reels_total_plays"), values.get("post_video_avg_time_watched")
+    except Exception as e:  # noqa: BLE001
+        resp = getattr(e, "response", None)
+        if resp is not None and "Unknown path components" in (resp.text or ""):
+            return None, None  # no es un video
+        _log_graph_error("video_insights de Facebook", video_id, e)
+        return None, None
 
 
 def _fetch_instagram_reach_and_saved(media_id, access_token):
@@ -620,6 +624,10 @@ def fetch_post_metrics(platform, external_id, access_token, media_type=None):
             comments = data.get("comments", {}).get("summary", {}).get("total_count", 0)
             shares = _fetch_facebook_shares(external_id, access_token)
             reach, impressions = _fetch_facebook_post_insights(external_id, access_token)
+            # Videos/reels de Facebook: reproducciones y tiempo promedio.
+            fb_plays, fb_avg_watch = (
+                _fetch_facebook_video_metrics(external_id, access_token) if media_type == "video" else (None, None)
+            )
             # Facebook no tiene un equivalente directo de "guardados" ni del
             # desglose seguidor/no-seguidor a nivel de post -- quedan en None
             # (no es "no se pudo traer", es "no existe esta metrica para
@@ -627,10 +635,9 @@ def fetch_post_metrics(platform, external_id, access_token, media_type=None):
             return {
                 "likes": likes, "comments": comments, "shares": shares, "reach": reach, "impressions": impressions,
                 "saved": None, "follower_reach": None, "non_follower_reach": None,
-                # 'plays'/'avg_watch_time_ms' son metricas de Reels de Instagram --
-                # no existen para Facebook, quedan en None (no es "no se pudo
-                # traer", es "no aplica a esta plataforma").
-                "plays": None, "avg_watch_time_ms": None,
+                # Solo videos/reels de Facebook (video_insights); en imagenes
+                # quedan en None.
+                "plays": fb_plays, "avg_watch_time_ms": fb_avg_watch,
             }
         else:
             r = requests.get(
