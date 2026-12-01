@@ -89,8 +89,36 @@ def _fetch_facebook_post_insights(post_id, access_token):
         values = {d["name"]: d["values"][0]["value"] for d in r.json().get("data", []) if d.get("values")}
         return values.get("post_total_media_view_unique"), None
     except Exception as e:  # noqa: BLE001
+        # Los videos de Pagina son nodos 'Video': no tienen el campo 'insights'
+        # (error #100 "nonexisting field (insights)"), tienen 'video_insights'.
+        resp = getattr(e, "response", None)
+        if resp is not None and "nonexisting field" in (resp.text or ""):
+            return _fetch_facebook_video_reach(post_id, access_token), None
         _log_graph_error("reach de post de Facebook", post_id, e)
         return None, None
+
+
+# Metricas de alcance unico para videos de Pagina, en orden de preferencia.
+# Meta renombra/depreca estas metricas seguido: se prueban en orden y cada
+# fallo queda logueado para ver cual sigue vigente.
+_FB_VIDEO_REACH_METRICS = ("total_video_media_view_unique", "total_video_impressions_unique")
+
+
+def _fetch_facebook_video_reach(video_id, access_token):
+    for metric in _FB_VIDEO_REACH_METRICS:
+        try:
+            r = requests.get(
+                f"https://graph.facebook.com/{GRAPH_API_VERSION}/{video_id}/video_insights",
+                params={"metric": metric, "access_token": access_token},
+                timeout=30,
+            )
+            r.raise_for_status()
+            for d in r.json().get("data", []):
+                if d.get("name") == metric and d.get("values"):
+                    return d["values"][0]["value"]
+        except Exception as e:  # noqa: BLE001
+            _log_graph_error(f"video_insights ({metric}) de Facebook", video_id, e)
+    return None
 
 
 def _fetch_instagram_reach_and_saved(media_id, access_token):
