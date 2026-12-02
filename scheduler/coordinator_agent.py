@@ -14,7 +14,8 @@ precios. Solo escribe filas de tarea para que la agencia las revise.
 Autonomia de cada tarea:
   - propose      -> status 'needs_approval' (la agencia decide)
   - alert_only   -> status 'pending' (aviso, no hay nada que aprobar)
-  - suggest_only -> status 'pending' (idea informativa)
+  - suggest_only -> status 'pending' (idea informativa: needs_human=false,
+                    confianza baja, o contenido sin datos suficientes)
 
 Idempotente: cada tarea lleva source_ref (run_id + indice, o strategy_id);
 si ya existe una tarea con ese source_ref no se vuelve a crear.
@@ -91,6 +92,9 @@ def tasks_from_analysis(client_id, run_id, analysis, stats=None):
         if gap and area != "otro":
             autonomy, status = "suggest_only", "pending"
         elif rec.get("needs_human") is False:
+            autonomy, status = "suggest_only", "pending"
+        # Confianza baja: idea informativa, no algo para aprobar.
+        elif _txt(rec.get("confidence"), 10) == "baja":
             autonomy, status = "suggest_only", "pending"
         else:
             autonomy, status = "propose", "needs_approval"
@@ -198,6 +202,10 @@ def _selftest():
     check("needs_human -> propose/needs_approval", t[0]["autonomy"] == "propose" and t[0]["status"] == "needs_approval")
     check("needs_human false -> suggest_only/pending", t[1]["autonomy"] == "suggest_only" and t[1]["status"] == "pending")
     check("prioridad por confianza", t[1]["priority"] == 1 and t[0]["priority"] == 2)
+
+    low = tasks_from_analysis("c1", "r0", {"recommendations": [rec("formato", conf="baja"), rec("gancho", conf="alta")]})
+    check("confianza baja -> suggest_only/pending", low[0]["autonomy"] == "suggest_only" and low[0]["status"] == "pending")
+    check("confianza alta sigue propose", low[1]["autonomy"] == "propose")
 
     gap = {"data_quality": ["Alcance (reach) es null en todos los posts"],
            "recommendations": [rec("formato"), rec("otro")]}
