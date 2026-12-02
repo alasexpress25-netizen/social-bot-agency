@@ -48,20 +48,31 @@ def _txt(v, n=300):
     return str(v or "").strip()[:n]
 
 
-def has_data_gap(analysis):
-    """True si el analista reporta que faltan metricas (reach/score nulos)."""
+def has_data_gap(analysis, stats=None):
+    """True si faltan metricas de verdad (no si solo algunos posts tienen reach null).
+
+    Con stats (los numeros que calculo el analista) se decide por los numeros:
+    sin posts con metricas, o sin ningun alcance registrado. Sin stats se cae
+    a leer el texto de data_quality del analista (menos fiable: alli aparece
+    'reach null' tambien cuando solo faltan algunos posts)."""
+    cur = (stats or {}).get("current")
+    if isinstance(cur, dict):
+        if not cur.get("posts_with_metrics"):
+            return True
+        return cur.get("avg_reach") is None
     for line in (analysis or {}).get("data_quality") or []:
         low = str(line).lower()
-        if "alcance" in low or "reach" in low or "score" in low:
-            if any(h in low for h in _NO_DATA_HINTS):
-                return True
+        if ("alcance" in low or "reach" in low or "score" in low) and \
+                any(h in low for h in _NO_DATA_HINTS) and \
+                any(w in low for w in ("todos", "ningun", "en cero", "sin datos")):
+            return True
     return False
 
 
-def tasks_from_analysis(client_id, run_id, analysis):
+def tasks_from_analysis(client_id, run_id, analysis, stats=None):
     """Una tarea por recomendacion, mas una alerta si faltan datos."""
     tasks = []
-    gap = has_data_gap(analysis)
+    gap = has_data_gap(analysis, stats)
     if gap:
         tasks.append({
             "client_id": client_id, "agent": AGENT, "task_type": "fix_data_quality",
@@ -129,8 +140,8 @@ def coordinate_client(client, dry_run=False):
     if runs:
         started = datetime.fromisoformat(runs[0]["started_at"].replace("Z", "+00:00"))
         if now - started <= timedelta(days=ANALYST_MAX_AGE_DAYS):
-            analysis = (runs[0].get("output") or {}).get("analysis") or {}
-            tasks += tasks_from_analysis(cid, runs[0]["id"], analysis)
+            out = runs[0].get("output") or {}
+            tasks += tasks_from_analysis(cid, runs[0]["id"], out.get("analysis") or {}, out.get("stats"))
         else:
             print(f"  [{name}] diagnostico del analista viejo ({started.date()}), se omite")
 
@@ -195,6 +206,15 @@ def _selftest():
     check("contenido con brecha -> suggest_only", t[1]["autonomy"] == "suggest_only")
     check("area 'otro' con brecha sigue propose", t[2]["autonomy"] == "propose")
 
+    ok_stats = {"current": {"posts_with_metrics": 13, "avg_reach": 4.9}}
+    partial = {"data_quality": ["Algunos registros de reach son null"], "recommendations": [rec("formato")]}
+    t = tasks_from_analysis("c1", "r3", partial, ok_stats)
+    check("reach null parcial NO es brecha (con stats)", len(t) == 1 and t[0]["autonomy"] == "propose")
+    t = tasks_from_analysis("c1", "r4", partial)
+    check("reach null parcial NO es brecha (solo texto)", len(t) == 1)
+    empty = {"current": {"posts_with_metrics": 0, "avg_reach": None}}
+    check("sin posts con metricas = brecha", has_data_gap({}, empty))
+    check("sin alcance = brecha", has_data_gap({}, {"current": {"posts_with_metrics": 5, "avg_reach": None}}))
     check("sin accion se omite", tasks_from_analysis("c", "r", {"recommendations": [{"area": "x"}]}) == [])
     s = task_from_strategy("c1", {"id": "s1", "period_month": "2026-12-01", "version": 1, "objective": "o", "run_id": "r"})
     check("estrategia draft -> needs_approval", s["status"] == "needs_approval" and s["task_type"] == "approve_strategy")
