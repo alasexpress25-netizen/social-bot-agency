@@ -38,6 +38,7 @@ se loguea el error y se sigue con la siguiente (un fallo puntual de Meta
 no debe frenar el resto de la recoleccion).
 """
 
+import sys
 from datetime import datetime, timezone, timedelta
 
 import requests
@@ -50,6 +51,35 @@ from sb_common import sb_delete, sb_get, sb_update, sb_upsert, GRAPH_API_VERSION
 # vez cada RETRY_COOLDOWN_HOURS horas. Ver migracion 0017.
 MAX_METRICS_FETCH_FAILURES = 3
 RETRY_COOLDOWN_HOURS = 24
+
+
+# Centinela: fetch_post_metrics lo devuelve cuando Meta dice que el post ya no
+# existe (distinto de None = "fallo cualquiera": token, limite de pedidos, caida).
+MEDIA_GONE = object()
+
+
+def is_missing_object_error(payload):
+    """True si el cuerpo de error de la Graph API es 'objeto inexistente'
+    (code 100 + error_subcode 33). OJO: Meta usa el mismo codigo cuando el
+    token no tiene permiso sobre ese objeto, por eso collect_post_metrics
+    no marca nada solo con esto (ver _token_works y la condicion de 2 fallos)."""
+    try:
+        err = (payload or {}).get("error") or {}
+        return err.get("code") == 100 and err.get("error_subcode") == 33
+    except AttributeError:
+        return False
+
+
+def _token_works(access_token):
+    """El token sigue siendo valido? (GET /me). Si si, y aun asi el post
+    'no existe', es mucho mas probable que lo hayan borrado que un problema
+    de permisos."""
+    try:
+        r = requests.get(f"https://graph.facebook.com/{GRAPH_API_VERSION}/me",
+                         params={"fields": "id", "access_token": access_token}, timeout=30)
+        return r.ok
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _log_graph_error(what, obj_id, e):
@@ -600,9 +630,9 @@ def _fetch_instagram_reel_metrics(media_id, access_token):
 def fetch_post_metrics(platform, external_id, access_token, media_type=None):
     """
     Devuelve un dict {likes, comments, shares, reach, impressions, saved,
-    plays, avg_watch_time_ms} o None si no se pudo traer nada (post
-    borrado, token vencido, etc. -- se loguea y se sigue con el resto, no
-    corta la corrida).
+    plays, avg_watch_time_ms}, None si no se pudo traer nada (token vencido,
+    limite de pedidos, etc. -- se loguea y se sigue con el resto, no corta
+    la corrida), o MEDIA_GONE si Meta dice que el post ya no existe.
 
     'media_type' es el valor generico guardado en socialbot_posts (viene de
     socialbot_media.media_type: 'image' | 'video' | 'carousel'), NO el tipo
@@ -671,6 +701,11 @@ def fetch_post_metrics(platform, external_id, access_token, media_type=None):
     except requests.HTTPError as e:
         detail = e.response.text[:200] if e.response is not None else str(e)
         print(f"No se pudieron traer metricas de {platform} {external_id}: {detail}")
+        try:
+            if e.response is not None and is_missing_object_error(e.response.json()):
+                return MEDIA_GONE
+        except ValueError:  # cuerpo que no es JSON
+            pass
         return None
     except Exception as e:
         print(f"No se pudieron traer metricas de {platform} {external_id}: {e}")
@@ -705,6 +740,7 @@ def collect_post_metrics():
         {
             "status": "eq.published",
             "published_at": f"gte.{since}",
+            "deleted_at": "is.null",
             "or": (
                 f"(metrics_fetch_failures.lt.{MAX_METRICS_FETCH_FAILURES},"
                 f"metrics_last_fetch_attempt.is.null,"
@@ -718,6 +754,7 @@ def collect_post_metrics():
 
     print(f"Actualizando metricas de {len(posts)} post(s) publicado(s) en los ultimos 30 dias...")
     updated = 0
+    deleted = 0
     skipped_in_cooldown = 0
     for post in posts:
         clean_id = _clean_external_id(post.get("external_post_id"))
@@ -745,6 +782,20 @@ def collect_post_metrics():
             account = accounts[0]
 
             metrics = fetch_post_metrics(account["platform"], clean_id, account["page_access_token"], media_type=post.get("media_type"))
+            if metrics is MEDIA_GONE:
+                # Se marca como borrado solo si falla al menos por 2da vez seguida
+                # Y el token sigue valido (si no, puede ser permiso/token, no borrado).
+                if prior_failures >= 1 and _token_works(account["page_access_token"]):
+                    sb_update(
+                        "socialbot_posts",
+                        {"id": f"eq.{post['id']}"},
+                        {"deleted_at": datetime.now(timezone.utc).isoformat()},
+                    )
+                    deleted += 1
+                    print(f"  Post {post['id']}: Meta ya no lo tiene, marcado como borrado (deleted_at).")
+                else:
+                    _record_fetch_failure()
+                continue
             if metrics is None:
                 _record_fetch_failure()
                 continue
@@ -769,7 +820,8 @@ def collect_post_metrics():
                 print(f"  (ademas, no se pudo registrar el fallo en socialbot_posts: {e2})")
 
     cooldown_note = f" ({skipped_in_cooldown} en cooldown, reintentados igual esta vez)" if skipped_in_cooldown else ""
-    print(f"Metricas actualizadas: {updated}/{len(posts)}.{cooldown_note}")
+    deleted_note = f" {deleted} marcado(s) como borrado(s)." if deleted else ""
+    print(f"Metricas actualizadas: {updated}/{len(posts)}.{cooldown_note}{deleted_note}")
 
 
 def collect_audience_reach():
@@ -1237,5 +1289,26 @@ def run():
     print(f"[{datetime.now(timezone.utc).isoformat()}] Recoleccion de metricas terminada.")
 
 
+def _selftest():
+    ok = True
+
+    def check(name, cond):
+        nonlocal ok
+        print(("OK   " if cond else "FAIL ") + name)
+        ok = ok and cond
+
+    gone = {"error": {"message": "Unsupported get request", "code": 100, "error_subcode": 33}}
+    check("code 100 + subcode 33 = objeto inexistente", is_missing_object_error(gone))
+    check("token vencido (190) no es borrado", not is_missing_object_error({"error": {"code": 190}}))
+    check("limite de pedidos (4) no es borrado", not is_missing_object_error({"error": {"code": 4}}))
+    check("code 100 con otro subcode no es borrado", not is_missing_object_error({"error": {"code": 100, "error_subcode": 2108006}}))
+    check("cuerpo vacio/None no rompe", not is_missing_object_error(None) and not is_missing_object_error({}))
+    check("cuerpo que no es dict no rompe", not is_missing_object_error([]))
+    check("MEDIA_GONE es distinto de None", MEDIA_GONE is not None)
+    return ok
+
+
 if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        sys.exit(0 if _selftest() else 1)
     run()

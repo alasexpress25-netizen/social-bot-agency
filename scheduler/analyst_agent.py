@@ -66,6 +66,14 @@ def _parse_dt(raw):
         return None
 
 
+def reach_not_applicable(platform, media_type, reach):
+    """True si el alcance esta vacio porque la plataforma NO lo ofrece, no porque
+    algo fallo: los videos/reels de Paginas de Facebook son nodos 'Video' y Meta
+    solo da reproducciones (plays), no alcance unico (ver metrics_collector.py,
+    _fetch_facebook_post_insights / _fetch_facebook_video_metrics)."""
+    return reach is None and platform == "facebook" and media_type == "video"
+
+
 def post_score(m):
     """Mismo score de enganche que content_planner.compute_scored_posts()."""
     return (m.get("likes") or 0) + (m.get("comments") or 0) * 2 + (m.get("shares") or 0) * 3
@@ -89,6 +97,7 @@ def window_summary(items):
         "posts_with_metrics": len(with_m),
         "avg_score": _avg([i["score"] for i in with_m]),
         "avg_reach": _avg([i["reach"] for i in with_m]),
+        "avg_plays": _avg([i.get("plays") for i in with_m]),
         "total_score": sum(i["score"] for i in with_m),
     }
 
@@ -108,6 +117,7 @@ def group_summary(items, key):
             "posts": len(rows),
             "avg_score": _avg([r["score"] for r in rows]),
             "avg_reach": _avg([r["reach"] for r in rows]),
+            "avg_plays": _avg([r.get("plays") for r in rows]),
         })
     out.sort(key=lambda r: r["avg_score"] or 0, reverse=True)
     return out
@@ -135,7 +145,7 @@ def build_stats(items, now, leads_cur=None, leads_prev=None, hook_ranking=None, 
     ranked = sorted([i for i in cur if i["has_metrics"]], key=lambda i: i["score"], reverse=True)
 
     def brief(i):
-        return {
+        out = {
             "score": i["score"],
             "reach": i["reach"],
             "format": i["media_type"],
@@ -143,6 +153,12 @@ def build_stats(items, now, leads_cur=None, leads_prev=None, hook_ranking=None, 
             "weekday": _WEEKDAYS_ES[local(i["published_at"]).weekday()],
             "caption": (i["caption"] or "")[:120],
         }
+        if i.get("reach_na"):
+            # No aplica (video de Facebook): se informa plays y se saca reach
+            # para que no parezca un dato faltante.
+            del out["reach"]
+            out["plays"] = i.get("plays")
+        return out
 
     stats = {
         "window_days": WINDOW_DAYS,
@@ -167,6 +183,12 @@ def build_stats(items, now, leads_cur=None, leads_prev=None, hook_ranking=None, 
         },
         "engagement_rate": engagement or {},
     }
+    if any(i.get("reach_na") for i in cur):
+        stats["metric_notes"] = [
+            "En Facebook los videos/reels no tienen alcance unico: Meta solo informa reproducciones (plays). "
+            "El alcance vacio en esos posts es normal (no es un error tecnico ni de la integracion) y esos posts "
+            "se evaluan por plays, no por reach."
+        ]
     return stats
 
 
@@ -177,29 +199,38 @@ def has_enough_data(stats):
 # ---------------------------------------------------------------------------
 # Lectura de datos
 # ---------------------------------------------------------------------------
-def load_items(client_id, now):
-    sb = _sb()
-    since = (now - timedelta(days=WINDOW_DAYS * 2)).isoformat()
-    posts = sb.sb_get("socialbot_posts", {
+def posts_query(client_id, since):
+    """Parametros de la consulta de posts. Excluye los que el cliente borro en
+    Meta (socialbot_posts.deleted_at, lo marca metrics_collector.py): sin esto
+    cuentan como 'publicaciones sin alcance' y disparan alertas falsas."""
+    return {
         "client_id": f"eq.{client_id}",
         "status": "eq.published",
         "published_at": f"gte.{since}",
+        "deleted_at": "is.null",
         "select": "id,caption,published_at,media_type,platform",
         "limit": "1000",
-    })
+    }
+
+
+def load_items(client_id, now):
+    sb = _sb()
+    since = (now - timedelta(days=WINDOW_DAYS * 2)).isoformat()
+    posts = sb.sb_get("socialbot_posts", posts_query(client_id, since))
     metrics = {}
     ids = [p["id"] for p in posts]
     for start in range(0, len(ids), 100):  # una consulta por tanda, no una por post
         chunk = ids[start:start + 100]
         rows = sb.sb_get("socialbot_post_metrics", {
             "post_id": f"in.({','.join(chunk)})",
-            "select": "post_id,likes,comments,shares,reach",
+            "select": "post_id,likes,comments,shares,reach,plays",
         })
         for r in rows:
             metrics[r["post_id"]] = r
     items = []
     for p in posts:
         m = metrics.get(p["id"])
+        reach = (m or {}).get("reach")
         items.append({
             "id": p["id"],
             "caption": p.get("caption"),
@@ -208,7 +239,9 @@ def load_items(client_id, now):
             "platform": p.get("platform") or "sin_dato",
             "has_metrics": m is not None,
             "score": post_score(m) if m else 0,
-            "reach": (m or {}).get("reach"),
+            "reach": reach,
+            "plays": (m or {}).get("plays"),
+            "reach_na": m is not None and reach_not_applicable(p.get("platform"), p.get("media_type"), reach),
         })
     return items
 
@@ -281,6 +314,7 @@ Reglas estrictas:
 - Cada hallazgo cita su evidencia (campo y valor, ej. "by_format.video.avg_score=84").
 - Las recomendaciones son sugerencias para un humano: nunca propongas cambiar precios, contratar pauta paga ni tocar horarios automaticamente; si lo ves relevante, sugerilo con needs_human=true.
 - Si los datos son insuficientes para algo, ponelo en data_quality en vez de adivinar.
+- Si hay "metric_notes", son limitaciones ESPERADAS de la plataforma: no las reportes como problema en data_quality ni recomiendes auditar la integracion tecnica por eso. En esos posts evalua por plays en vez de reach.
 - Responde en espanol rioplatense, claro y sin relleno.
 
 Responde SOLO con un JSON con esta forma exacta:
@@ -466,6 +500,23 @@ def _selftest():
     check("sin datos suficientes", not has_enough_data(build_stats(items[:2], now)))
     check("pct_change con 0 => None", pct_change(5, 0) is None)
     check("post_score pondera", post_score({"likes": 1, "comments": 1, "shares": 1}) == 6)
+    check("video de Facebook sin reach: no aplica", reach_not_applicable("facebook", "video", None))
+    check("imagen de Facebook sin reach: SI es dato faltante", not reach_not_applicable("facebook", "image", None))
+    check("reel de Instagram sin reach: SI es dato faltante", not reach_not_applicable("instagram", "video", None))
+    check("video de Facebook CON reach: no aplica no corresponde", not reach_not_applicable("facebook", "video", 5))
+    fbv = item(1, "video", 10, None, platform="facebook"); fbv["reach_na"] = True; fbv["plays"] = 120
+    fbv2 = item(2, "video", 20, None, platform="facebook"); fbv2["reach_na"] = True; fbv2["plays"] = 80
+    ig = item(3, "image", 30, 400); ig["plays"] = None
+    sn = build_stats([fbv, fbv2, ig], now)
+    check("avg_reach ignora los que no aplican", sn["current"]["avg_reach"] == 400.0)
+    check("avg_plays se calcula", sn["current"]["avg_plays"] == 100.0)
+    check("metric_notes aparece con videos de FB", bool(sn.get("metric_notes")))
+    fb_top = [b for b in sn["top_posts"] if b["platform"] == "facebook"]
+    check("brief de video FB: sin reach, con plays", fb_top and "reach" not in fb_top[0] and fb_top[0]["plays"] in (120, 80))
+    check("sin videos de FB: sin metric_notes", "metric_notes" not in build_stats(items, now))
+    q = posts_query("c1", "2026-01-01")
+    check("consulta excluye posts borrados", q.get("deleted_at") == "is.null")
+    check("consulta sigue filtrando publicados del cliente", q["status"] == "eq.published" and q["client_id"] == "eq.c1")
 
     raw = {
         "summary": "ok", "findings": [{"title": "t", "detail": "d", "evidence": ["a=1"], "impact": "raro"}, {"detail": "sin titulo"}],

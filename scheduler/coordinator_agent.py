@@ -60,7 +60,9 @@ def has_data_gap(analysis, stats=None):
     if isinstance(cur, dict):
         if not cur.get("posts_with_metrics"):
             return True
-        return cur.get("avg_reach") is None
+        # Sin alcance pero con reproducciones (videos de Facebook) no es una
+        # brecha de datos: Meta no da alcance para esos posts.
+        return cur.get("avg_reach") is None and cur.get("avg_plays") is None
     for line in (analysis or {}).get("data_quality") or []:
         low = str(line).lower()
         if ("alcance" in low or "reach" in low or "score" in low) and \
@@ -223,6 +225,7 @@ def _selftest():
     empty = {"current": {"posts_with_metrics": 0, "avg_reach": None}}
     check("sin posts con metricas = brecha", has_data_gap({}, empty))
     check("sin alcance = brecha", has_data_gap({}, {"current": {"posts_with_metrics": 5, "avg_reach": None}}))
+    check("sin alcance pero con plays (videos FB) NO es brecha", not has_data_gap({}, {"current": {"posts_with_metrics": 5, "avg_reach": None, "avg_plays": 90.0}}))
     check("sin accion se omite", tasks_from_analysis("c", "r", {"recommendations": [{"area": "x"}]}) == [])
     s = task_from_strategy("c1", {"id": "s1", "period_month": "2026-12-01", "version": 1, "objective": "o", "run_id": "r"})
     check("estrategia draft -> needs_approval", s["status"] == "needs_approval" and s["task_type"] == "approve_strategy")
